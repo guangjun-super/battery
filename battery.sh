@@ -23,6 +23,7 @@ configfolder=$HOME/.battery
 logfile=$configfolder/battery.log
 maintain_percentage_tracker_file=$configfolder/maintain.percentage
 maintain_voltage_tracker_file=$configfolder/maintain.voltage
+original_smc_state_file=$configfolder/smc.original
 daemon_path=$HOME/Library/LaunchAgents/battery.plist
 daemon_label="com.battery.cli"
 calibrate_pidfile=$configfolder/calibrate.pid
@@ -111,8 +112,11 @@ Usage:
     block adapter power until the battery reaches the specified level; battery maintenance is restored upon completion
     eg: battery discharge 90
 
+  battery reset
+    stop battery background activity and restore the saved original SMC state from ~/.battery/smc.original
+
   battery uninstall
-    enable charging and remove the installed battery CLI files
+    restore the saved original SMC state when available, then remove the installed battery CLI files
 
 "
 
@@ -224,6 +228,106 @@ function smc_write_hex() {
 
 function log_smc_capabilities() {
 	log "SMC capabilities: tahoe=$smc_supports_tahoe legacy=$smc_supports_legacy CHIE=$smc_supports_adapter_chie CH0I=$smc_supports_adapter_ch0i CH0J=$smc_supports_adapter_ch0j"
+}
+
+function get_managed_smc_keys() {
+	if [[ "$smc_supports_tahoe" == "true" ]]; then
+		echo "CHTE"
+	elif [[ "$smc_supports_legacy" == "true" ]]; then
+		echo "CH0B"
+		echo "CH0C"
+	fi
+
+	if [[ "$smc_supports_adapter_chie" == "true" ]]; then
+		echo "CHIE"
+	elif [[ "$smc_supports_adapter_ch0j" == "true" ]]; then
+		echo "CH0J"
+	elif [[ "$smc_supports_adapter_ch0i" == "true" ]]; then
+		echo "CH0I"
+	fi
+
+	if [[ -n "$(smc_read_hex ACLC)" ]]; then
+		echo "ACLC"
+	fi
+}
+
+function save_original_smc_state_if_missing() {
+	if [[ -s "$original_smc_state_file" ]]; then
+		log "Original SMC state already saved at $original_smc_state_file"
+		return 0
+	fi
+
+	log "Saving original SMC state to $original_smc_state_file"
+	local tmpfile="${original_smc_state_file}.tmp.$$"
+	local saved_any="false"
+
+	{
+		echo "# Original SMC values saved before battery started managing charging"
+		while IFS= read -r key; do
+			[[ -z "$key" ]] && continue
+			local value
+			value=$(smc_read_hex "$key")
+			if [[ -n "$value" ]]; then
+				echo "$key=$value"
+				saved_any="true"
+			fi
+		done < <(get_managed_smc_keys)
+	} >"$tmpfile"
+
+	if [[ "$saved_any" == "true" ]]; then
+		mv "$tmpfile" "$original_smc_state_file"
+	else
+		rm -f "$tmpfile"
+		log "⚠️ No supported SMC keys were available to save"
+	fi
+}
+
+function capture_original_smc_state() {
+	save_original_smc_state_if_missing
+}
+
+function restore_saved_smc_key() {
+	local key="$1"
+	local hex_value="$2"
+
+	case "$key:$hex_value" in
+	CHTE:00000000 | CHTE:01000000 | CH0B:00 | CH0B:02 | CH0C:00 | CH0C:02 | CHIE:00 | CHIE:08 | CH0I:00 | CH0I:01 | CH0J:00 | CH0J:01 | ACLC:00 | ACLC:01 | ACLC:02 | ACLC:03 | ACLC:04)
+		log "Restoring $key to $hex_value"
+		smc_write_hex "$key" "$hex_value"
+		return $?
+		;;
+	*)
+		log "⚠️ Saved value $hex_value for $key is outside the supported restore set, skipping"
+		return 1
+		;;
+	esac
+}
+
+function restore_original_smc_state_if_available() {
+	if [[ ! -s "$original_smc_state_file" ]]; then
+		log "No saved original SMC state found at $original_smc_state_file"
+		return 1
+	fi
+
+	log "Restoring original SMC state from $original_smc_state_file"
+	local restored_any="false"
+	local restore_failed="false"
+
+	while IFS='=' read -r key hex_value; do
+		[[ -z "$key" || "$key" == \#* ]] && continue
+		if restore_saved_smc_key "$key" "$hex_value"; then
+			restored_any="true"
+		else
+			restore_failed="true"
+		fi
+	done <"$original_smc_state_file"
+
+	if [[ "$restored_any" == "true" && "$restore_failed" == "false" ]]; then
+		return 0
+	fi
+
+	log "⚠️ Unable to fully restore the saved SMC state"
+	return 1
 }
 
 ## #################
@@ -503,6 +607,17 @@ function get_active_maintain_target() {
 	fi
 }
 
+function stop_background_battery_activity() {
+	if test -f "$calibrate_pidfile"; then
+		pid=$(cat "$calibrate_pidfile" 2>/dev/null)
+		kill $pid &>/dev/null
+		log "🚨 Calibration process have been stopped"
+	fi
+	rm -f "$calibrate_pidfile" 2>/dev/null
+
+	$battery_binary disable_daemon >/dev/null 2>&1 || true
+}
+
 # Use the following function to apply any setup related fixes which require root permissions.
 function fixup_installation_owner_mode() {
 	local username=$1
@@ -511,6 +626,7 @@ function fixup_installation_owner_mode() {
 	ensure_owner_mode $username staff 644 "$logfile"
 	ensure_owner_mode $username staff 644 "$maintain_percentage_tracker_file"
 	ensure_owner_mode $username staff 644 "$maintain_voltage_tracker_file"
+	ensure_owner_mode $username staff 644 "$original_smc_state_file"
 	ensure_owner_mode $username staff 644 "$calibrate_pidfile"
 
 	ensure_owner_mode root wheel 755 "$visudo_folder"
@@ -612,20 +728,44 @@ if [[ "$action" == "reinstall" ]] || [[ "$action" == "update" ]] || [[ "$action"
 	exit 1
 fi
 
+# Setup helper: capture the original SMC state before the user starts using the tool.
+if [[ "$action" == "save_original_smc_state" ]]; then
+	capture_original_smc_state
+	exit 0
+fi
+
+# Reset helper
+if [[ "$action" == "reset" ]]; then
+
+	assert_not_running_as_root
+	stop_background_battery_activity
+
+	if ! restore_original_smc_state_if_available; then
+		log "Error: failed to restore the saved original SMC state from $original_smc_state_file"
+		exit 1
+	fi
+
+	$battery_binary status
+	exit 0
+fi
+
 # Uninstall helper
 if [[ "$action" == "uninstall" ]]; then
 
 	if [[ ! "$setting" == "silent" ]]; then
-		echo "This will enable charging and remove the installed battery CLI files"
+		echo "This will restore the saved original SMC state when available and remove the installed battery CLI files"
 		echo "Press any key to continue"
 		read
 	fi
 
-	$battery_binary maintain stop
+	stop_background_battery_activity
 	$battery_binary remove_daemon
 
-	enable_charging
-	disable_discharging
+	if ! restore_original_smc_state_if_available; then
+		log "Falling back to enabling charging and disabling discharging"
+		enable_charging
+		disable_discharging
+	fi
 
 	sudo rm -fv /usr/local/bin/battery
 	sudo rm -fv /usr/local/bin/smc
@@ -923,17 +1063,12 @@ if [[ "$action" == "maintain" ]]; then
 
 	assert_not_running_as_root
 
-	disable_discharging
-
-	if test -f "$calibrate_pidfile"; then
-		pid=$(cat "$calibrate_pidfile" 2>/dev/null)
-		kill $pid &>/dev/null
-		log "🚨 Calibration process have been stopped"
-	fi
+	stop_background_battery_activity
 
 	if [[ "$setting" == "stop" ]]; then
+		save_original_smc_state_if_missing
 		log "Stopping LaunchAgent maintenance & enabling charging as default state"
-		$battery_binary disable_daemon
+		disable_discharging
 		enable_charging
 		$battery_binary status
 		exit 0
@@ -976,6 +1111,14 @@ if [[ "$action" == "maintain" ]]; then
 		log "No maintenance setting to recover, leaving LaunchAgent disabled"
 		exit 0
 	fi
+
+	# Keep this as a compatibility fallback for installs created before setup.sh
+	# started capturing the original SMC state during installation.
+	if [[ "$setting" != "recover" ]]; then
+		save_original_smc_state_if_missing
+	fi
+
+	disable_discharging
 
 	if [[ "$setting" == "recover" ]]; then
 		log "Restoring battery maintenance from saved tracker files"

@@ -105,6 +105,9 @@ sudo chmod -h 644 $logfile
 echo "[  9 ] Setup visudo configuration"
 sudo $binfolder/battery visudo
 
+echo "[ 10 ] Save the original SMC state for future restore"
+sudo -u "$calling_user" env HOME="/Users/$calling_user" "$binfolder/battery" save_original_smc_state
+
 echo -e "\n🎉 Battery tool installed. Type \"battery help\" for instructions.\n"
 
 exit 0

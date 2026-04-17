@@ -29,6 +29,7 @@ bash setup.sh
 - `battery.sh` as `/usr/local/co.palokaj.battery/battery`
 - `dist/smc` as `/usr/local/co.palokaj.battery/smc`
 - a `/usr/local/bin/battery` symlink for convenience
+- the current charging-related SMC values into `~/.battery/smc.original` so they can be restored later
 
 ## Usage
 
@@ -50,6 +51,9 @@ battery charging off
 
 # Force adapter power off until the battery drops to a target
 battery discharge 80
+
+# Restore the saved original SMC state captured during setup
+battery reset
 
 # Show current status
 battery status
@@ -76,4 +80,6 @@ bash setup.sh
 battery uninstall
 ```
 
-This re-enables charging, removes the installed CLI files, and deletes local configuration.
+This restores the saved original SMC state when available, removes the installed CLI files,
+and deletes local configuration. If the saved state cannot be restored, it falls back to
+re-enabling charging and disabling forced discharging before uninstalling.
