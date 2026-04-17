@@ -1,10 +1,10 @@
 #!/bin/bash
 
 ## ###############
-## Update management
-## variables are used by this binary as well at the update script
+## Versioning
+## Increment this whenever battery.sh changes so installed copies stay traceable.
 ## ###############
-BATTERY_CLI_VERSION="v1.3.4"
+BATTERY_CLI_VERSION="v1.4.0"
 
 # If a script may run as root:
 #   - Reset PATH to safe defaults at the very beginning of the script.
@@ -25,6 +25,8 @@ logfile=$configfolder/battery.log
 maintain_percentage_tracker_file=$configfolder/maintain.percentage
 maintain_voltage_tracker_file=$configfolder/maintain.voltage
 daemon_path=$HOME/Library/LaunchAgents/battery.plist
+daemon_label="com.battery.cli"
+legacy_daemon_label="com.battery.app"
 calibrate_pidfile=$configfolder/calibrate.pid
 path_configfile=/etc/paths.d/50-battery
 
@@ -36,7 +38,7 @@ voltage_hyst_max="2"
 
 # SECURITY NOTES:
 # - ALWAYS hardcode and use the absolute path to the battery executables to avoid PATH-based spoofing.
-#   Think of the scenario where 'battery update_silent' running as root invokes 'battery visudo' as a
+#   Think of the scenario where a root-invoked maintenance helper executes 'battery visudo' as a
 #   PATH spoofing opportunity example.
 # - Ensure this script, smc binary and their parent folders are root-owned and not writable by
 #   the user or others.
@@ -45,16 +47,6 @@ voltage_hyst_max="2"
 binfolder="/usr/local/co.palokaj.battery"
 battery_binary="$binfolder/battery"
 smc_binary="$binfolder/smc"
-
-# GitHub URLs for setup and updates.
-# Temporarily set to your username and branch to test update functionality with your fork.
-# Security note: Do NOT allow github_user or github_branch to be injected via environment
-#                variables or any other means. Keep them hardcoded.
-github_user="actuallymentor"
-github_branch="main"
-github_url_setup_sh="https://raw.githubusercontent.com/${github_user}/battery/${github_branch}/setup.sh"
-github_url_update_sh="https://raw.githubusercontent.com/${github_user}/battery/${github_branch}/update.sh"
-github_url_battery_sh="https://raw.githubusercontent.com/${github_user}/battery/${github_branch}/battery.sh"
 
 ## ###############
 ## Housekeeping
@@ -83,7 +75,7 @@ Usage:
     output battery SMC status, % and time remaining
 
   battery logs LINES[integer, optional]
-    output logs of the battery CLI and GUI
+    output battery CLI logs and local config details
     eg: battery logs 100
 
   battery maintain PERCENTAGE[1-100,stop] or RANGE[lower-upper]
@@ -110,7 +102,7 @@ Usage:
   battery calibrate
     calibrate the battery by discharging it to 15%, then recharging it to 100%, and keeping it there for 1 hour
     battery maintenance is restored upon completion
-    menubar battery app execution and/or battery maintain command will interrupt calibration
+    running another battery command will interrupt calibration
 
   battery charge LEVEL[1-100]
     charge the battery to a certain percentage; battery maintenance is restored upon completion
@@ -120,14 +112,8 @@ Usage:
     block adapter power until the battery reaches the specified level; battery maintenance is restored upon completion
     eg: battery discharge 90
 
-  battery update
-    update the battery utility to the latest version
-
-  battery reinstall
-    reinstall the battery utility to the latest version (reruns the installation script)
-
   battery uninstall
-    enable charging, remove the smc tool, and the battery script
+    enable charging and remove the installed battery CLI files
 
 "
 
@@ -135,14 +121,9 @@ Usage:
 # File location: /etc/sudoers.d/battery
 # Purpose:
 # - Allows this script to execute 'sudo smc -w' commands without requiring a user password.
-# - Allows passwordless updates.
 visudoconfig="
-# Visudo settings for the battery utility installed from https://github.com/actuallymentor/battery
+# Visudo settings for the battery CLI utility
 # intended to be placed in $visudo_file on a mac
-
-# Allow passwordless update (All battery app executables are owned by root to prevent privilege escalation attacks)
-ALL ALL = NOPASSWD: $battery_binary update_silent
-ALL ALL = NOPASSWD: $battery_binary update_silent is_enabled
 
 # Allow passwordless battery-charging–related SMC write commands
 Cmnd_Alias    CHARGING_OFF = $smc_binary -k CH0B -w 02, $smc_binary -k CH0C -w 02, $smc_binary -k CHTE -w 01000000
@@ -155,11 +136,6 @@ ALL ALL = NOPASSWD: CHARGING_ON
 ALL ALL = NOPASSWD: FORCE_DISCHARGE_OFF
 ALL ALL = NOPASSWD: FORCE_DISCHARGE_ON
 ALL ALL = NOPASSWD: LED_CONTROL
-
-# Temporarily keep passwordless SMC reading commands so the old menubar GUI versions don't ask for password on each launch
-# trying to execute 'battery visudo'. There is no harm in removing this, so do it as soon as you believe users are no
-# longer using old versions.
-ALL ALL = NOPASSWD: $smc_binary -k CH0C -r, $smc_binary -k CH0I -r, $smc_binary -k ACLC -r, $smc_binary -k CHIE -r, $smc_binary -k CHTE -r
 "
 
 # Get parameters
@@ -467,26 +443,11 @@ function determine_unprivileged_user() {
 	echo "$username"
 }
 
-function assert_unprivileged_user() {
-	local username="$1"
-	if [[ -z "$username" || "$username" == "root" ]]; then
-		log "❌ 'battery $action $setting $subsetting': failed to determine unprivileged user"
-		exit 11
-	fi
-}
-
 function assert_not_running_as_root() {
 	if [[ $EUID -eq 0 ]]; then
 		echo " ❌ The following command should not be executed with root privileges:"
 		echo "        battery $action $setting $subsetting"
 		echo "    Please, try running without 'sudo'"
-		exit 1
-	fi
-}
-
-function assert_running_as_root() {
-	if [[ $EUID -ne 0 ]]; then
-		log "❌ battery $action $setting $subsetting: must be executed with root privileges"
 		exit 1
 	fi
 }
@@ -511,12 +472,8 @@ function ensure_owner_mode() {
 }
 
 # Use the following function to apply any setup related fixes which require root permissions.
-# This function is executed by 'update_silent' action with EUID==0.
 function fixup_installation_owner_mode() {
 	local username=$1
-
-	ensure_owner_mode $username staff 755 "$(dirname "$daemon_path")"
-	ensure_owner_mode $username staff 644 "$daemon_path"
 
 	ensure_owner_mode $username staff 755 "$configfolder"
 	ensure_owner_mode $username staff 644 "$pidfile"
@@ -534,18 +491,6 @@ function fixup_installation_owner_mode() {
 
 	# Do some cleanup after previous versions
 	sudo rm -f "$configfolder/visudo.tmp"
-}
-
-function is_latest_version_installed() {
-	# Check if content is reachable first with HEAD request
-	curl -sSI "$github_url_battery_sh" &>/dev/null || return 0
-
-	# Download the remote script then check if our version string is present.
-	# Note: piping curl directly into grep -q causes a broken-pipe error (curl error 56)
-	# because grep -q exits on first match while curl is still writing.
-	local remote_script
-	remote_script="$(curl -sS "$github_url_battery_sh" 2>/dev/null)"
-	echo "$remote_script" | grep -q "$BATTERY_CLI_VERSION"
 }
 
 ## ###############
@@ -629,104 +574,18 @@ if [[ "$action" == "visudo" ]]; then
 	exit 0
 fi
 
-# Reinstall helper
-if [[ "$action" == "reinstall" ]]; then
-	echo "This will run curl -sS ${github_url_setup_sh} | bash"
-	if [[ ! "$setting" == "silent" ]]; then
-		echo "Press any key to continue"
-		read
-	fi
-	curl -sS "$github_url_setup_sh" | bash
-	exit 0
-fi
-
-# Update helper for GUI app
-if [[ "$action" == "update_silent" ]]; then
-
-	assert_running_as_root
-
-	# Exit with success when the GUI app just checks if passwordless updates are enabled
-	if [[ "$setting" == "is_enabled" ]]; then
-		exit 0
-	fi
-
-	# Try updating
-	if ! is_latest_version_installed; then
-		curl -sS "$github_url_update_sh" | bash
-		echo "✅ battery background script was updated to the latest version."
-	else
-		echo "☑️  No updates found"
-	fi
-
-	# Update the visudo configuration on each update ensuring that the latest version
-	# is always installed.
-	# Note: this will overwrite the visudo configuration file only if it is outdated.
-	$battery_binary visudo
-
-	# Determine the name of unprivileged user
-	username="$(determine_unprivileged_user "")"
-	assert_unprivileged_user "$username"
-
-	# Use opportunity to fixup installation
-	fixup_installation_owner_mode "$username"
-
-	exit 0
-fi
-
-# Update helper for Terminal users
-if [[ "$action" == "update" ]]; then
-
-	assert_not_running_as_root
-
-	# The older GUI versions 1_3_2 and below can not run silent passwordless update and
-	# will complain with alert. Just exit with success and let them update themselves.
-	# Remove this condition in future versions when you believe the old UI is not used anymore.
-	if [[ "$setting" == "silent" ]]; then
-		exit 0
-	fi
-
-	if ! curl -fsI "$github_url_battery_sh" &>/dev/null; then
-		echo "❌ Can't check for updates: no internet connection (or GitHub unreachable)."
-		exit 1
-	fi
-
-	# The code below repeats integrity checks from GUI app, specifically from
-	# app/modules/battery.js: 'initialize_battery'. Try keeping it consistent.
-
-	function check_installation_integrity() (
-		function not_link_and_root_owned() {
-			[[ ! -L "$1" ]] && [[ $(stat -f '%u' "$1") -eq 0 ]]
-		}
-
-		not_link_and_root_owned "$binfolder" && \
-		not_link_and_root_owned "$battery_binary" && \
-		not_link_and_root_owned "$smc_binary" && \
-		sudo -n "$battery_binary" update_silent is_enabled >/dev/null 2>&1
-	)
-
-	if ! check_installation_integrity; then
-		version_before="0" # Force restart maintenance process
-		echo -e "‼️ The battery installation seems to be broken. Forcing reinstall...\n"
-		$battery_binary reinstall silent
-	else
-		version_before="$($battery_binary version)"
-		sudo $battery_binary update_silent
-	fi
-
-	# Restart background maintenance process if update was installed
-	if [[ -x $battery_binary ]] && [[ "$($battery_binary version)" != "$version_before" ]]; then
-		printf "\n%s\n" "🛠️  Restarting 'battery maintain' ..."
-		$battery_binary maintain recover
-	fi
-
-	exit 0
+# Network-based update paths are intentionally disabled in this CLI-only build.
+if [[ "$action" == "reinstall" ]] || [[ "$action" == "update" ]] || [[ "$action" == "update_silent" ]]; then
+	echo "❌ Network updates are disabled in this CLI-only build."
+	echo "   Pull the desired revision locally and rerun ./setup.sh from the repository checkout."
+	exit 1
 fi
 
 # Uninstall helper
 if [[ "$action" == "uninstall" ]]; then
 
 	if [[ ! "$setting" == "silent" ]]; then
-		echo "This will enable charging, and remove the smc tool and battery script"
+		echo "This will enable charging and remove the installed battery CLI files"
 		echo "Press any key to continue"
 		read
 	fi
@@ -1220,7 +1079,7 @@ if [[ "$action" == "create_daemon" ]]; then
 <plist version=\"1.0\">
 	<dict>
 		<key>Label</key>
-		<string>com.battery.app</string>
+		<string>$daemon_label</string>
 		<key>ProgramArguments</key>
 		<array>
 			<string>$battery_binary</string>
@@ -1261,8 +1120,14 @@ if [[ "$action" == "create_daemon" ]]; then
 
 	fi
 
+	# The daemon file is written by this script, so only its own mode is managed here.
+	chmod 644 "$daemon_path" 2>/dev/null || true
+
+	# Disable the legacy label during migration from GUI-era installs.
+	launchctl disable "gui/$(id -u "$USER")/$legacy_daemon_label" >/dev/null 2>&1 || true
+
 	# enable daemon
-	launchctl enable "gui/$(id -u $USER)/com.battery.app"
+	launchctl enable "gui/$(id -u "$USER")/$daemon_label"
 	exit 0
 
 fi
@@ -1270,8 +1135,9 @@ fi
 # Disable daemon
 if [[ "$action" == "disable_daemon" ]]; then
 
-	log "Disabling daemon at gui/$(id -u $USER)/com.battery.app"
-	launchctl disable "gui/$(id -u $USER)/com.battery.app"
+	log "Disabling daemon at gui/$(id -u "$USER")/$daemon_label"
+	launchctl disable "gui/$(id -u "$USER")/$daemon_label" >/dev/null 2>&1 || true
+	launchctl disable "gui/$(id -u "$USER")/$legacy_daemon_label" >/dev/null 2>&1 || true
 	exit 0
 
 fi
@@ -1290,17 +1156,14 @@ if [[ "$action" == "logs" ]]; then
 	amount="${2:-100}"
 
 	echo -e "👾 Battery CLI logs:\n"
-	tail -n $amount $logfile
-
-	echo -e "\n🖥️	Battery GUI logs:\n"
-	tail -n $amount "$configfolder/gui.log"
+	tail -n "$amount" "$logfile"
 
 	echo -e "\n📁 Config folder details:\n"
 	ls -lah $configfolder
 
 	echo -e "\n⚙️	Battery data:\n"
 	$battery_binary status
-	$battery_binary | grep -E "v\d.*"
+	$battery_binary version
 
 	exit 0
 

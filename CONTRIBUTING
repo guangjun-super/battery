@@ -8,5 +8,6 @@ Some things to keep in mind:
 
 - I do not monitor the issue anymore, it's too much
 - You ARE welcome to tag me in pull requests if you need help. I might respond slow, but I will see you
-- The CLI is the place for fancy new features. The GUI app is minimalistic on purpose.
+- This repository is intentionally CLI-only. Please keep changes focused on local battery-control behavior.
+- Please do not introduce GUI code, telemetry, or runtime network requests.
 - Please please test any changes you make in great detail and add what and how you tested to the PR. It will make it much faster for me to check if everything is ready for shipping
