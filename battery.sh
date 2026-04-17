@@ -4,7 +4,7 @@
 ## Versioning
 ## Increment this whenever battery.sh changes so installed copies stay traceable.
 ## ###############
-BATTERY_CLI_VERSION="v1.4.0"
+BATTERY_CLI_VERSION="v1.4.1"
 
 # If a script may run as root:
 #   - Reset PATH to safe defaults at the very beginning of the script.
@@ -20,13 +20,11 @@ trap 'exit 130' INT
 visudo_folder=/private/etc/sudoers.d
 visudo_file=${visudo_folder}/battery
 configfolder=$HOME/.battery
-pidfile=$configfolder/battery.pid
 logfile=$configfolder/battery.log
 maintain_percentage_tracker_file=$configfolder/maintain.percentage
 maintain_voltage_tracker_file=$configfolder/maintain.voltage
 daemon_path=$HOME/Library/LaunchAgents/battery.plist
 daemon_label="com.battery.cli"
-legacy_daemon_label="com.battery.app"
 calibrate_pidfile=$configfolder/calibrate.pid
 path_configfile=/etc/paths.d/50-battery
 
@@ -78,15 +76,16 @@ Usage:
     output battery CLI logs and local config details
     eg: battery logs 100
 
-  battery maintain PERCENTAGE[1-100,stop] or RANGE[lower-upper]
-    reboot-persistent battery level maintenance: turn off charging above, and on below a certain value
+  battery maintain PERCENTAGE[1-100,stop,recover] or RANGE[lower-upper]
+    reboot-persistent battery level maintenance managed by a LaunchAgent: turn off charging above, and on below a certain value
     it has the option of a --force-discharge flag that discharges even when plugged in (this does NOT work well with clamshell mode)
     eg: battery maintain 80           # maintain at 80%
     eg: battery maintain 70-80        # maintain between 70-80%
     eg: battery maintain stop
+    eg: battery maintain recover      # restore the previous maintenance target
 
-  battery maintain VOLTAGE[${voltage_min}V-${voltage_max}V,stop] (HYSTERESIS[${voltage_hyst_min}V-${voltage_hyst_max}V])
-    reboot-persistent battery level maintenance: keep battery at a certain voltage
+  battery maintain VOLTAGE[${voltage_min}V-${voltage_max}V,stop,recover] (HYSTERESIS[${voltage_hyst_min}V-${voltage_hyst_max}V])
+    reboot-persistent battery level maintenance managed by a LaunchAgent: keep battery at a certain voltage
   default hysteresis: 0.1V
     eg: battery maintain 11.4V       # keeps battery between 11.3V and 11.5V
     eg: battery maintain 11.4V 0.3V  # keeps battery between 11.1V and 11.7V
@@ -407,9 +406,24 @@ function get_charger_state() {
 	echo "$ac_attached"
 }
 
-function get_maintain_percentage() {
-	maintain_percentage=$(cat $maintain_percentage_tracker_file 2>/dev/null)
-	echo "$maintain_percentage"
+function get_maintain_target() {
+	local maintain_percentage=$(cat "$maintain_percentage_tracker_file" 2>/dev/null)
+	if [[ -n "$maintain_percentage" ]]; then
+		if valid_percentage_range "$maintain_percentage"; then
+			echo "${maintain_percentage/-/% - }%"
+		else
+			echo "$maintain_percentage%"
+		fi
+		return 0
+	fi
+
+	local maintain_voltage=$(cat "$maintain_voltage_tracker_file" 2>/dev/null)
+	if [[ -n "$maintain_voltage" ]]; then
+		echo "$maintain_voltage" | awk '{print $1 "V ±" $2 "V"}'
+		return 0
+	fi
+
+	return 1
 }
 
 function get_voltage() {
@@ -471,12 +485,29 @@ function ensure_owner_mode() {
 	fi
 }
 
+function get_launchctl_domain() {
+	echo "gui/$(id -u)"
+}
+
+function get_daemon_service_target() {
+	echo "$(get_launchctl_domain)/$daemon_label"
+}
+
+function daemon_is_loaded() {
+	launchctl print "$(get_daemon_service_target)" >/dev/null 2>&1
+}
+
+function get_active_maintain_target() {
+	if daemon_is_loaded; then
+		get_maintain_target
+	fi
+}
+
 # Use the following function to apply any setup related fixes which require root permissions.
 function fixup_installation_owner_mode() {
 	local username=$1
 
 	ensure_owner_mode $username staff 755 "$configfolder"
-	ensure_owner_mode $username staff 644 "$pidfile"
 	ensure_owner_mode $username staff 644 "$logfile"
 	ensure_owner_mode $username staff 644 "$maintain_percentage_tracker_file"
 	ensure_owner_mode $username staff 644 "$maintain_voltage_tracker_file"
@@ -887,19 +918,12 @@ if [[ "$action" == "maintain_voltage_synchronous" ]]; then
 
 fi
 
-# Asynchronous battery level maintenance
+# Reboot-persistent battery level maintenance controller
 if [[ "$action" == "maintain" ]]; then
 
 	assert_not_running_as_root
 
 	disable_discharging
-
-	# Kill old process silently
-	if test -f "$pidfile"; then
-		log "Killing old maintain process at $(cat $pidfile)"
-		pid=$(cat "$pidfile" 2>/dev/null)
-		kill $pid &>/dev/null
-	fi
 
 	if test -f "$calibrate_pidfile"; then
 		pid=$(cat "$calibrate_pidfile" 2>/dev/null)
@@ -908,8 +932,7 @@ if [[ "$action" == "maintain" ]]; then
 	fi
 
 	if [[ "$setting" == "stop" ]]; then
-		log "Killing running maintain daemons & enabling charging as default state"
-		rm $pidfile 2>/dev/null
+		log "Stopping LaunchAgent maintenance & enabling charging as default state"
 		$battery_binary disable_daemon
 		enable_charging
 		$battery_binary status
@@ -949,22 +972,22 @@ if [[ "$action" == "maintain" ]]; then
 
 	fi
 
-	# Start maintenance script
-	if [ "$is_voltage" = true ]; then
-		log "Starting battery maintenance at ${setting}V ±${subsetting}V"
-		nohup $battery_binary maintain_voltage_synchronous $setting $subsetting >>$logfile &
-	else
-		if valid_percentage_range "$setting"; then
-			log "Starting battery maintenance between ${setting/-/% and }%"
-		else
-			log "Starting battery maintenance at $setting% $subsetting"
-		fi
-		nohup $battery_binary maintain_synchronous $setting $subsetting >>$logfile &
+	if [[ "$setting" == "recover" ]] && ! test -s "$maintain_percentage_tracker_file" && ! test -s "$maintain_voltage_tracker_file"; then
+		log "No maintenance setting to recover, leaving LaunchAgent disabled"
+		exit 0
 	fi
 
-	# Store pid of maintenance process and setting
-	echo $! >$pidfile
-	pid=$(cat "$pidfile" 2>/dev/null)
+	if [[ "$setting" == "recover" ]]; then
+		log "Restoring battery maintenance from saved tracker files"
+	elif [[ "$is_voltage" = true ]]; then
+		log "Starting battery maintenance at ${setting}V ±${subsetting}V via LaunchAgent"
+	else
+		if valid_percentage_range "$setting"; then
+			log "Starting battery maintenance between ${setting/-/% and }% via LaunchAgent"
+		else
+			log "Starting battery maintenance at $setting% $subsetting via LaunchAgent"
+		fi
+	fi
 
 	if ! [[ "$setting" == "recover" ]]; then
 
@@ -987,7 +1010,7 @@ if [[ "$action" == "maintain" ]]; then
 
 	fi
 
-	# Enable the daemon that continues maintaining after reboot
+	# Reload the LaunchAgent with the latest tracker values.
 	$battery_binary create_daemon
 
 	exit 0
@@ -1022,7 +1045,7 @@ if [[ "$action" == "calibrate" ]]; then
 	echo "[ 4 ] Discharging battery to 80%"
 	BATTERY_HELPER_MODE=1 $battery_binary discharge 80 &>/dev/null
 
-	# Remove pidfile
+	# Remove calibration pidfile
 	rm -f $calibrate_pidfile
 
 	# Recover old maintain status
@@ -1038,18 +1061,8 @@ fi
 if [[ "$action" == "status" ]]; then
 
 	log "Battery at $(get_battery_percentage)% ($(get_remaining_time) remaining), $(get_voltage)V, smc charging $(get_smc_charging_status)"
-	if test -f $pidfile; then
-		maintain_percentage=$(cat $maintain_percentage_tracker_file 2>/dev/null)
-		if [[ $maintain_percentage ]]; then
-			if valid_percentage_range "$maintain_percentage"; then
-				maintain_level="${maintain_percentage/-/% - }%"
-			else
-				maintain_level="$maintain_percentage%"
-			fi
-		else
-			maintain_level=$(cat $maintain_voltage_tracker_file 2>/dev/null)
-			maintain_level=$(echo "$maintain_level" | awk '{print $1 "V ±" $2 "V"}')
-		fi
+	maintain_level=$(get_active_maintain_target)
+	if [[ -n "$maintain_level" ]]; then
 		log "Your battery is currently being maintained at $maintain_level"
 	fi
 	exit 0
@@ -1059,11 +1072,11 @@ fi
 # Status logger in csv format
 if [[ "$action" == "status_csv" ]]; then
 
-	echo "$(get_battery_percentage),$(get_remaining_time),$(get_smc_charging_status),$(get_smc_discharging_status),$(get_maintain_percentage)"
+	echo "$(get_battery_percentage),$(get_remaining_time),$(get_smc_charging_status),$(get_smc_discharging_status),$(get_active_maintain_target)"
 
 fi
 
-# launchd daemon creator, inspiration: https://www.launchd.info/
+# launchd LaunchAgent creator and reloader, inspiration: https://www.launchd.info/
 if [[ "$action" == "create_daemon" ]]; then
 
 	assert_not_running_as_root
@@ -1123,11 +1136,13 @@ if [[ "$action" == "create_daemon" ]]; then
 	# The daemon file is written by this script, so only its own mode is managed here.
 	chmod 644 "$daemon_path" 2>/dev/null || true
 
-	# Disable the legacy label during migration from GUI-era installs.
-	launchctl disable "gui/$(id -u "$USER")/$legacy_daemon_label" >/dev/null 2>&1 || true
+	daemon_domain=$(get_launchctl_domain)
+	daemon_service_target=$(get_daemon_service_target)
 
-	# enable daemon
-	launchctl enable "gui/$(id -u "$USER")/$daemon_label"
+	# Reload the current LaunchAgent so it is the sole maintenance process with the latest tracker values.
+	launchctl enable "$daemon_service_target" >/dev/null 2>&1 || true
+	launchctl bootout "$daemon_domain" "$daemon_path" >/dev/null 2>&1 || true
+	launchctl bootstrap "$daemon_domain" "$daemon_path"
 	exit 0
 
 fi
@@ -1135,9 +1150,10 @@ fi
 # Disable daemon
 if [[ "$action" == "disable_daemon" ]]; then
 
-	log "Disabling daemon at gui/$(id -u "$USER")/$daemon_label"
-	launchctl disable "gui/$(id -u "$USER")/$daemon_label" >/dev/null 2>&1 || true
-	launchctl disable "gui/$(id -u "$USER")/$legacy_daemon_label" >/dev/null 2>&1 || true
+	daemon_service_target=$(get_daemon_service_target)
+	log "Disabling daemon at $daemon_service_target"
+	launchctl bootout "$daemon_service_target" >/dev/null 2>&1 || true
+	launchctl disable "$daemon_service_target" >/dev/null 2>&1 || true
 	exit 0
 
 fi
@@ -1145,7 +1161,8 @@ fi
 # Remove daemon
 if [[ "$action" == "remove_daemon" ]]; then
 
-	rm $daemon_path 2>/dev/null
+	$battery_binary disable_daemon >/dev/null 2>&1 || true
+	rm "$daemon_path" 2>/dev/null
 	exit 0
 
 fi

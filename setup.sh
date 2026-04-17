@@ -61,7 +61,6 @@ fi
 # Set variables
 binfolder=/usr/local/co.palokaj.battery
 configfolder=/Users/$calling_user/.battery
-pidfile=$configfolder/battery.pid
 logfile=$configfolder/battery.log
 path_configfile=/etc/paths.d/50-battery
 
@@ -102,10 +101,6 @@ sudo chmod -h 755 $configfolder
 touch $logfile
 sudo chown -h $calling_user $logfile
 sudo chmod -h 644 $logfile
-
-touch $pidfile
-sudo chown -h $calling_user $pidfile
-sudo chmod -h 644 $pidfile
 
 echo "[  9 ] Setup visudo configuration"
 sudo $binfolder/battery visudo
