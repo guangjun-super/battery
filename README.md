@@ -1,8 +1,9 @@
 # Battery charge limiter for Apple Silicon MacBooks
 
-This repository now contains a CLI-only battery charge limiter for Apple Silicon MacBooks.
-The Electron GUI, auto-update flow, telemetry, and other runtime network access have been
-removed on purpose. The remaining feature set focuses on local battery charging control only.
+This repository contains a local-first battery charge limiter for Apple Silicon MacBooks.
+It includes the CLI utility in `battery.sh` and a Swift menu bar app under `app/`.
+The old Electron GUI, auto-update flow, telemetry, and other runtime network access have been
+removed on purpose.
 
 ## Requirements
 
@@ -11,10 +12,11 @@ removed on purpose. The remaining feature set focuses on local battery charging 
 
 ## Runtime behavior
 
-- No GUI is included
+- The shipped GUI is a local-only Swift menu bar app
 - No telemetry is sent
 - No auto-update checks are performed
 - Installation uses the local repository checkout instead of downloading remote files
+- The menu bar app only uses bundled local files when it installs or updates the CLI
 
 ## Installation
 
@@ -67,6 +69,31 @@ For the full command list:
 ```bash
 battery help
 ```
+
+## Swift Menu Bar App
+
+The repository also includes a Swift/AppKit menu bar app that mirrors the old app's local
+battery-limiter behavior without automatic network requests.
+
+Build and launch it from the repository root with:
+
+```bash
+swift run BatteryApp
+```
+
+On first launch, the app checks the locally installed CLI and, when needed, reinstalls it from
+the bundled files in this repository checkout. It does not download updates or send analytics.
+
+The current Swift app can:
+
+- show the live battery state and current power source in the menu bar menu
+- set a single limit or a maintenance range directly from presets or custom input
+- pause maintenance without discarding the saved target, then resume it later
+- uninstall directly from the menu
+- react immediately to AC power attach and detach events by refreshing the UI and reapplying the limiter when needed
+
+The app is intended for Apple Silicon MacBooks with an internal battery. On desktop Macs such as
+Mac mini, it exits with an unsupported-device message instead of trying to parse battery state.
 
 ## Updating
 
