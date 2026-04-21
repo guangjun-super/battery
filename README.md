@@ -42,6 +42,9 @@ battery maintain 80
 # Keep the battery within a resting range
 battery maintain 70-80
 
+# If the battery is already above the target while plugged in, actively discharge to the upper bound first
+battery maintain 70-80 --force-discharge
+
 # Stop maintaining and return to normal charging
 battery maintain stop
 

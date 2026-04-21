@@ -4,7 +4,7 @@
 ## Versioning
 ## Increment this whenever battery.sh changes so installed copies stay traceable.
 ## ###############
-BATTERY_CLI_VERSION="v1.4.1"
+BATTERY_CLI_VERSION="v1.4.2"
 
 # If a script may run as root:
 #   - Reset PATH to safe defaults at the very beginning of the script.
@@ -82,6 +82,7 @@ Usage:
     it has the option of a --force-discharge flag that discharges even when plugged in (this does NOT work well with clamshell mode)
     eg: battery maintain 80           # maintain at 80%
     eg: battery maintain 70-80        # maintain between 70-80%
+    eg: battery maintain 70-80 --force-discharge
     eg: battery maintain stop
     eg: battery maintain recover      # restore the previous maintenance target
 
@@ -382,9 +383,23 @@ function disable_discharging() {
 	# Keep track of status
 	is_charging=$(get_smc_charging_status)
 
-	if ! valid_percentage "$setting"; then
+	if valid_percentage_range "$setting"; then
 
-		log "Disabling discharging: No valid maintain percentage set, enabling charging"
+		log "Disabling discharging: Range target $setting detected, enabling charging until maintenance loop takes over"
+		# use direct commands since enable_charging also calls disable_discharging, and causes an eternal loop
+		if [[ "$smc_supports_tahoe" == "true" ]]; then
+			smc_write_hex CHTE 00000000
+		elif [[ "$smc_supports_legacy" == "true" ]]; then
+			smc_write_hex CH0B 00
+			smc_write_hex CH0C 00
+		else
+			log "⚠️ Unable to reset charging state"
+		fi
+		change_magsafe_led_color "orange"
+
+	elif ! valid_percentage "$setting"; then
+
+		log "Disabling discharging: No valid single maintain percentage set, enabling charging"
 		# use direct commands since enable_charging also calls disable_discharging, and causes an eternal loop
 		if [[ "$smc_supports_tahoe" == "true" ]]; then
 			smc_write_hex CHTE 00000000
@@ -511,12 +526,15 @@ function get_charger_state() {
 }
 
 function get_maintain_target() {
-	local maintain_percentage=$(cat "$maintain_percentage_tracker_file" 2>/dev/null)
-	if [[ -n "$maintain_percentage" ]]; then
+	local maintain_percentage_line=$(cat "$maintain_percentage_tracker_file" 2>/dev/null)
+	if [[ -n "$maintain_percentage_line" ]]; then
+		local maintain_percentage=""
+		local maintain_percentage_subsetting=""
+		read -r maintain_percentage maintain_percentage_subsetting _ <<<"$maintain_percentage_line"
 		if valid_percentage_range "$maintain_percentage"; then
-			echo "${maintain_percentage/-/% - }%"
+			echo "${maintain_percentage/-/% - }%${maintain_percentage_subsetting:+ (force discharge)}"
 		else
-			echo "$maintain_percentage%"
+			echo "$maintain_percentage%${maintain_percentage_subsetting:+ (force discharge)}"
 		fi
 		return 0
 	fi
@@ -925,10 +943,12 @@ if [[ "$action" == "maintain_synchronous" ]]; then
 		# Before doing anything, log out environment details as a debugging trail
 		log "Debug trail. User: $USER, config folder: $configfolder, logfile: $logfile, file called with 1: $1, 2: $2"
 
-		maintain_percentage=$(cat $maintain_percentage_tracker_file 2>/dev/null)
-		if [[ $maintain_percentage ]]; then
-			log "Recovering maintenance percentage $maintain_percentage"
-			setting=$(echo $maintain_percentage)
+		maintain_percentage_line=$(cat "$maintain_percentage_tracker_file" 2>/dev/null)
+		if [[ -n "$maintain_percentage_line" ]]; then
+			read -r recovered_setting recovered_subsetting _ <<<"$maintain_percentage_line"
+			log "Recovering maintenance percentage $recovered_setting${recovered_subsetting:+ $recovered_subsetting}"
+			setting="$recovered_setting"
+			subsetting="$recovered_subsetting"
 		else
 			log "No setting to recover, exiting"
 			exit 0
@@ -957,8 +977,8 @@ if [[ "$action" == "maintain_synchronous" ]]; then
 
 	# Check if the user requested that the battery maintenance first discharge to the desired level
 	if [[ "$subsetting" == "--force-discharge" ]]; then
-		# Before we start maintaining the battery level, first discharge to the target level
-		discharge_target="$lower_bound"
+		# For range targets, first discharge to the upper bound so the battery enters the requested band sooner.
+		discharge_target="$upper_bound"
 		log "Triggering discharge to $discharge_target before enabling charging limiter"
 		BATTERY_HELPER_MODE=1 $battery_binary discharge "$discharge_target"
 		log "Discharge pre battery-maintenance complete, continuing to battery maintenance loop"
@@ -975,6 +995,12 @@ if [[ "$action" == "maintain_synchronous" ]]; then
 		log "Charging to and maintaining at $setting% from $battery_percentage%"
 	fi
 
+	if [[ "$battery_percentage" -gt "$upper_bound" && "$(get_charger_state)" == "1" && "$subsetting" != "--force-discharge" ]]; then
+		log "Battery is above the target range on AC power. Charging will stay disabled, but the battery will not be actively discharged unless you rerun battery maintain with --force-discharge or unplug AC power."
+	fi
+
+	last_maintain_band=""
+
 	# Loop until battery percent is exceeded
 	while true; do
 
@@ -984,17 +1010,27 @@ if [[ "$action" == "maintain_synchronous" ]]; then
 
 		if [[ "$battery_percentage" -ge "$upper_bound" && ("$is_charging" == "enabled" || "$ac_attached" == "1") ]]; then
 
-			log "Charge at or above $upper_bound%"
+			if [[ "$last_maintain_band" != "above" ]]; then
+				log "Charge at or above $upper_bound%"
+				change_magsafe_led_color "green"
+			fi
 			if [[ "$is_charging" == "enabled" ]]; then
 				disable_charging
 			fi
-			change_magsafe_led_color "green"
+			last_maintain_band="above"
 
 		elif [[ "$battery_percentage" -lt "$lower_bound" && "$is_charging" == "disabled" ]]; then
 
-			log "Charge below $lower_bound%"
+			if [[ "$last_maintain_band" != "below" ]]; then
+				log "Charge below $lower_bound%"
+				change_magsafe_led_color "orange"
+			fi
 			enable_charging
-			change_magsafe_led_color "orange"
+			last_maintain_band="below"
+
+		else
+
+			last_maintain_band="within"
 
 		fi
 
@@ -1142,8 +1178,12 @@ if [[ "$action" == "maintain" ]]; then
 			log "Maintaining battery at ${setting}V ±${subsetting}V"
 
 		else
-			log "Writing new setting $setting to $maintain_percentage_tracker_file"
-			echo $setting >$maintain_percentage_tracker_file
+			log "Writing new setting $setting${subsetting:+ $subsetting} to $maintain_percentage_tracker_file"
+			if [[ -n "$subsetting" ]]; then
+				echo "$setting $subsetting" >$maintain_percentage_tracker_file
+			else
+				echo "$setting" >$maintain_percentage_tracker_file
+			fi
 			if valid_percentage_range "$setting"; then
 				log "Maintaining battery between ${setting/-/% and }%"
 			else
